@@ -6,9 +6,10 @@
  *   就只导入 index.js 并 `continue`，不再扫描其他 .js。所以指令类必须由这里汇总导出。
  * - loader 紧接着（同文件 130 行）执行 `const app = module.apps ? { ...module.apps } : module`，
  *   把导出的 `apps` 摊平当成插件集合。这就是 `index.js + apps/` 模式的约定。
- * - 代价是本插件不参与热重载：loader 只在逐个扫描 .js 的那条分支里调 `this.watch()`
- *   （同文件 73 行），走 index.js 分支时一个 chokidar 监听都不注册。改 lib/*.js 或
- *   apps/*.js 之后必须 `#重启`。
+ * - 代价是在 TRSS-Yunzai 上本插件不参与热重载：loader 只在逐个扫描 .js 的那条分支里调
+ *   `this.watch()`（同文件 73 行），走 index.js 分支时一个 chokidar 监听都不注册。改
+ *   lib/*.js 或 apps/*.js 之后必须 `#重启`。（JiuLi 那套框架会热重载，且会重新求值嵌套
+ *   模块 —— 走下面那段资源交接，见 takeOverFromPreviousGraph 的说明。）
  * - 配置文件不在此列，它有两条当场生效的路（见 lib/reload.js）：锅巴 / Web 面板 /
  *   `#抖音设置` 保存时改的是内存里的同一份配置，本来就是即时的；直接改 config/config.yaml
  *   则由本文件末尾的 installConfigWatcher() 监听并热重载（`#抖音重载` 可手动触发）。
@@ -20,21 +21,50 @@
  *   就能免重启生效。
  * - 退出收尾同理要在导入期挂：它包的是 Bot.restart，而 `#重启` 随时可能来
  *   （见 lib/shutdown.js —— 服务器上重启走 execve，不收就会留下 Chromium）。
+ * - 「框架会重新求值整张模块图」的环境（JiuLi 的插件热重载就会，见下）下，导入期建立的
+ *   进程级资源会各多一份：定时续火任务、config.yaml 监听、聊天库句柄、可能开着的 Chromium。
+ *   旧模块图收不到任何通知，所以用 globalThis 上的握手把资源交出来（takeOverFromPreviousGraph）。
+ *   本文件里用 globalThis 而不是模块级变量是有意的：模块级变量在重新求值后就清零了，
+ *   新图看不见旧图握着什么。
  *
  * 顶层 await 会算进 loader 的插件加载超时（cfg.bot.plugin_load_timeout，默认 60 秒）。
  */
 import fs from "node:fs"
 import path from "node:path"
-import { pluginRoot, log } from "./lib/util.js"
+import { pluginRoot, log, toError } from "./lib/util.js"
 import { scheduler } from "./lib/scheduler.js"
 import { setupWeb } from "./lib/web.js"
-import { installShutdownHooks } from "./lib/shutdown.js"
+import { installShutdownHooks, shutdown } from "./lib/shutdown.js"
 import { installConfigWatcher } from "./lib/reload.js"
+
+/**
+ * 上一次加载本插件留下的「交还资源」函数（JiuLi 热重载 / 任何会重新求值模块图的框架）。
+ *
+ * 为什么要这一步：热重载会重新求值 index.js 与它 import 的整张模块图，而 lib/scheduler.js、
+ * lib/reload.js 里的 resource 都挂在模块作用域上 —— 新图拿到的是全新的一套，旧图那套
+ * （一个已经注册好的 node-schedule 任务、一个还活着的 fs.watch、一个打开的 sqlite 句柄、
+ *  可能还开着的 Chromium）依然存在，于是每热重载一次就多一份：定时续火会跑两遍、
+ * 配置变更会被处理两次、浏览器进程留在系统里。
+ *
+ * 交给旧图的 shutdown() 收尾最省事：它本来就是「退出前把定时任务、聊天/登录会话、浏览器、
+ * 聊天库依次收干净」的那套代码（lib/shutdown.js），幂等且带超时兜底。TRSS-Yunzai 不热重载，
+ * 这个全局量永远是 undefined，等于没有这段代码。
+ */
+if (typeof globalThis.__hlDouyinHandoff === "function") {
+  try {
+    await globalThis.__hlDouyinHandoff()
+  } catch (error) {
+    log("warn", "上一个模块图交还资源失败，继续加载：", toError(error).message)
+  }
+}
 
 setupWeb()
 scheduler.reschedule()
 installShutdownHooks()
 installConfigWatcher()
+
+// 登记本次加载的「交还资源」入口：下一次热重载会先 await 它
+globalThis.__hlDouyinHandoff = () => shutdown("插件热重载，旧模块图交还资源")
 
 const appsDir = path.join(pluginRoot, "apps")
 const files = fs.existsSync(appsDir) ? fs.readdirSync(appsDir).filter(f => f.endsWith(".js")) : []

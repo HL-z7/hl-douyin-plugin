@@ -16,6 +16,10 @@
  * - 文件：`#抖音文件登录 账号名` + 发一个 txt。QQ 输入框会截断超长文本，而抖音完整
  *         Cookie 常超出该限制，粘贴进去即残缺，因此长 Cookie 必须用文件传
  *
+ * 另有 `#抖音刷新ck`：凭证还能救（sessionid 未失效，只是 ttwid/msToken 等短命字段陈旧）
+ * 时访问一次抖音换回新 Cookie，免去重扫；救不了时如实告知，见 lib/login.js 的
+ * refreshAccountCookie。
+ *
  * Cookie 等同于账号本体，因此群内一律拒收：出现即尝试撤回并要求私聊重发。
  */
 import fs from "node:fs"
@@ -26,7 +30,7 @@ import { toError, ensureDir, dataDir, safeFileName, log } from "../lib/util.js"
 import { store, parseCookieInput } from "../lib/store.js"
 import { audit } from "../lib/audit.js"
 import { isRunning } from "../lib/spark.js"
-import { startQrLogin, manualLogin, checkAccount, submitSmsCode } from "../lib/login.js"
+import { startQrLogin, manualLogin, checkAccount, submitSmsCode, refreshAccountCookie } from "../lib/login.js"
 import { sendPrivate } from "../lib/bot.js"
 import { revokeTicket } from "../lib/remote.js"
 
@@ -50,6 +54,9 @@ export class DouyinLogin extends plugin {
         { reg: "^#?(dy|抖音)自动登录", fnc: "autoLogin", permission: "master" },
         { reg: "^#?(dy|抖音)(扫码)?登录", fnc: "qrLogin", permission: "master" },
         { reg: "^#?(dy|抖音)(检查|验证)(cookie|CK|ck)?$", fnc: "checkCookies", permission: "master" },
+        // 排在 panel.js 的「#抖音刷新(配置)?」之前无关紧要：那条正则要求刷新后面没有别的内容，
+        // 「刷新ck」带 ck 不会撞上；这里把 ck/cookie/凭证 都收进来，参数可带账号名
+        { reg: "^#?(dy|抖音)刷新(ck|CK|cookie|Cookie|凭证)", fnc: "refreshCookies", permission: "master" },
         { reg: "^#?(dy|抖音)账号(列表)?$", fnc: "listAccounts", permission: "master" },
         { reg: "^#?(dy|抖音)删除账号", fnc: "removeAccount", permission: "master" },
       ],
@@ -314,6 +321,47 @@ export class DouyinLogin extends plugin {
     for (const acc of accounts) {
       try {
         const r = await checkAccount(e.self_id, acc.id)
+        lines.push(`${r.ok ? "✅" : "❌"} ${acc.name}：${r.message}`)
+      } catch (error) {
+        lines.push(`❌ ${acc.name}：${toError(error).message}`)
+      }
+    }
+    return e.reply(lines.join("\n"))
+  }
+
+  /**
+   * 刷新账号 Cookie：`#抖音刷新ck [账号名]`。
+   *
+   * 不带账号名则把当前机器人的账号逐个刷一遍（与 checkCookies 一样串行，避免同时开
+   * 多个浏览器页面触发风控）。适合的场景是凭证「半失效」：续火开始报错、面板显示
+   * 异常，但 sessionid 还没被服务端作废——访问一次抖音就能换回一套新 Cookie，不用重
+   * 新扫码。sessionid 已作废时刷新救不回来，会如实回复要求重新登录。
+   *
+   * 刷新与续火/聊天窗抢同一把账号锁：账号正被占用时该项报「该账号正在…」，
+   * 其余账号不受影响继续刷。
+   *
+   * @param {object} e 消息事件
+   * @returns {Promise<*>} 汇总结果的回复
+   */
+  async refreshCookies(e) {
+    const name = e.msg.replace(/^#?(dy|抖音)刷新(ck|CK|cookie|Cookie|凭证)\s*/, "").trim()
+    const accounts = store.list(e.self_id)
+    if (!accounts.length) return e.reply("还没有抖音账号，先发送「#抖音登录」")
+
+    let targets = accounts
+    if (name) {
+      const acc = store.findByName(e.self_id, name)
+      if (!acc) return e.reply(`未找到账号「${name}」，发送「#抖音账号」查看列表`)
+      targets = [acc]
+    }
+
+    await e.reply(
+      `开始刷新${targets.length > 1 ? ` ${targets.length} 个账号的` : "账号"} Cookie，需要逐个打开抖音，请稍候…`
+    )
+    const lines = []
+    for (const acc of targets) {
+      try {
+        const r = await refreshAccountCookie(e.self_id, acc.id)
         lines.push(`${r.ok ? "✅" : "❌"} ${acc.name}：${r.message}`)
       } catch (error) {
         lines.push(`❌ ${acc.name}：${toError(error).message}`)

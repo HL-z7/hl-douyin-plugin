@@ -192,7 +192,7 @@ function saveAccounts(rows) {
     const account = store.upsert(plan.botId, plan.input)
     if (plan.cookie) {
       // 走 manualLogin 而非直接 store.upsert：allowManualCookie 开关判定与审计记录都在其中
-      manualLogin(plan.botId, { name: account.name, cookie: plan.cookie, source: "guoba" })
+      manualLogin(plan.botId, { name: account.name, cookie: plan.cookie, source: "guoba", accountId: account.id })
       summary.push(`${account.name} 的 Cookie 已更新`)
     }
   }
@@ -205,7 +205,7 @@ function saveAccounts(rows) {
     if (!acc) continue
     store.remove(botId, accountId)
     audit.add("account.remove", { botId, accountId, account: acc.name, source: "guoba" })
-    summary.push(`已删除 ${acc.name} 及其 Cookie`)
+    summary.push(`已删除 ${acc.name} 及其 Cookie${acc.targets?.length ? "（好友配置已留成备份方案）" : ""}`)
   }
   lastAccountIds = kept
 
@@ -631,7 +631,7 @@ export function supportGuoba() {
         {
           field: "security.allowManualCookie",
           label: "允许手动导入 Cookie",
-          bottomHelpMessage: "关闭后只能扫码登录，#抖音手动登录 与面板的粘贴框都会被拒绝",
+          bottomHelpMessage: "关闭后只能扫码登录，#抖音ck登录 / #抖音文件登录 与面板的粘贴框都会被拒绝",
           component: "Switch",
         },
         {
@@ -663,10 +663,11 @@ export function supportGuoba() {
         },
         {
           field: "security.autoSms",
-          label: "自己接管短信验证",
+          label: "面板扫码时自己接管短信验证",
           bottomHelpMessage:
             "抖音要求短信验证时，由插件自己在页面上点「接收短信验证码 → 发送验证码」，再私信跟你要那几位数字，收到后自动填回提交，不用点开任何链接。" +
-            "默认关：它会真往你绑定的手机发一条短信。只想临时用一次的话直接发「#抖音自动登录」（那条指令不看这个开关）；这里打开则「#抖音登录」也一并走这条路。" +
+            "这个开关只管 Web 面板扫码时的默认值（弹窗里也能单独勾选）。指令不看它：「#抖音登录」一律自动接管，「#抖音手动登录」一律走远程验证页面。" +
+            "默认关是因为它会真往你绑定的手机发一条短信。" +
             "只对短信验证有效，滑块/拼图仍走上面的远程操作页面",
           component: "Switch",
         },

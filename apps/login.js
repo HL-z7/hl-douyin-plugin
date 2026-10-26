@@ -8,11 +8,12 @@
  * lib/audit.js（审计）。
  *
  * 四条登录路径，覆盖不同场景：
- * - 扫码：`#抖音登录`，浏览器抓 Cookie 后自动落盘
- * - 自动：`#抖音自动登录`，扫码之外再接管短信验证——抖音弹「身份验证」时插件自己点
- *         「接收短信验证码 → 发送验证码」，只向发起人索取验证码数字。异地登录、账号有
- *         风控标记的号常卡在这一步，这条路不需要打开任何链接
- * - 粘贴：`#抖音手动登录 账号名 Cookie`，适合短 Cookie
+ * - 扫码（默认自动）：`#抖音登录`（同义 `#抖音自动登录`），浏览器抓 Cookie 后自动落盘；
+ *         抖音弹「身份验证」时插件自己点「接收短信验证码 → 发送验证码」，只向发起人索取
+ *         验证码数字。异地登录、账号有风控标记的号常卡在这一步，这条路不需要打开任何链接
+ * - 扫码（手动）：`#抖音手动登录`，验证一律走远程操作页面，由人自己点，插件不代发短信
+ * - 粘贴：`#抖音ck登录 账号名 Cookie`，适合短 Cookie。`#抖音手动登录 账号名 Cookie` 这个
+ *         老写法仍然认（后面跟着像 Cookie 的内容就按粘贴处理）
  * - 文件：`#抖音文件登录 账号名` + 发一个 txt。QQ 输入框会截断超长文本，而抖音完整
  *         Cookie 常超出该限制，粘贴进去即残缺，因此长 Cookie 必须用文件传
  *
@@ -26,7 +27,7 @@ import fs from "node:fs"
 import path from "node:path"
 import common from "../../../lib/common/common.js"
 import { config } from "../lib/config.js"
-import { toError, ensureDir, dataDir, safeFileName, log } from "../lib/util.js"
+import { toError, ensureDir, dataDir, safeFileName, log, formatTime } from "../lib/util.js"
 import { store, parseCookieInput } from "../lib/store.js"
 import { audit } from "../lib/audit.js"
 import { isRunning } from "../lib/spark.js"
@@ -45,49 +46,70 @@ export class DouyinLogin extends plugin {
       event: "message",
       priority: 800,
       rule: [
-        // 文件登录单开一条指令而不复用 `#抖音手动登录`：后者的正则会把后续参数当成
-        // Cookie 位置的内容吞掉。这里只收账号名，txt 由随后挂的上下文接收
+        // 文件登录单开一条指令：账号名之后的内容不会被当成 Cookie 吞掉。
+        // 这里只收账号名，txt 由随后挂的上下文接收
         { reg: "^#?(dy|抖音)(文件|txt|TXT)登录", fnc: "fileLogin", permission: "master" },
-        { reg: "^#?(dy|抖音)手动登录", fnc: "manualLogin", permission: "master" },
-        // 必须排在扫码登录前面：`^#?(dy|抖音)(扫码)?登录` 不是全字匹配，
-        // 「抖音自动登录」里的「登录」会被它先吃掉
-        { reg: "^#?(dy|抖音)自动登录", fnc: "autoLogin", permission: "master" },
-        { reg: "^#?(dy|抖音)(扫码)?登录", fnc: "qrLogin", permission: "master" },
+        // 粘贴 Cookie 的专用指令。原先用的是 `#抖音手动登录`，那个名字现在归「手动扫码」了
+        { reg: "^#?(dy|抖音)(ck|CK|cookie|Cookie|粘贴)登录", fnc: "cookieLogin", permission: "master" },
+        // 手动扫码：抖音要短信验证时不代点按钮，走远程操作页面。必须排在 `#抖音登录` 前面——
+        // 那条正则不是全字匹配，「手动登录」末尾的「登录」会被它先吃掉。
+        // 后面跟着 Cookie 的老写法（`#抖音手动登录 账号名 Cookie`）在函数里转给粘贴登录
+        { reg: "^#?(dy|抖音)手动(扫码)?登录", fnc: "manualQrLogin", permission: "master" },
+        // `#抖音登录` 默认就是自动登录（自动接管短信验证）；`#抖音自动登录` 留作同义词
+        { reg: "^#?(dy|抖音)(自动|扫码)?登录", fnc: "qrLogin", permission: "master" },
         { reg: "^#?(dy|抖音)(检查|验证)(cookie|CK|ck)?$", fnc: "checkCookies", permission: "master" },
         // 排在 panel.js 的「#抖音刷新(配置)?」之前无关紧要：那条正则要求刷新后面没有别的内容，
         // 「刷新ck」带 ck 不会撞上；这里把 ck/cookie/凭证 都收进来，参数可带账号名
         { reg: "^#?(dy|抖音)刷新(ck|CK|cookie|Cookie|凭证)", fnc: "refreshCookies", permission: "master" },
         { reg: "^#?(dy|抖音)账号(列表)?$", fnc: "listAccounts", permission: "master" },
         { reg: "^#?(dy|抖音)删除账号", fnc: "removeAccount", permission: "master" },
+        { reg: "^#?(dy|抖音)合并(账号)?", fnc: "mergeAccount", permission: "master" },
       ],
     })
   }
 
   /**
-   * 扫码登录：二维码用图片发回，状态变化再补一条文本。
+   * `#抖音登录`（同义：`#抖音自动登录`、`#抖音扫码登录`）：扫码 + 自动接管短信验证。
+   *
+   * 抖音弹「身份验证」时插件自己点「接收短信验证码 → 发送验证码」，只向发起人要那几位数字；
+   * 滑块、拼图等代点不了的验证照旧落回远程操作页面。传 true 表示显式打开，不读 security.autoSms。
+   * 它会真的向绑定手机发一条短信，但只在抖音主动要求验证时才发。
+   *
+   * 账号名与已有账号同名时视为「重新登录该账号」：凭证落到旧记录上，续火好友保留。
    * @param {object} e 消息事件
    * @returns {Promise<*>} startLogin 的结果
    */
   qrLogin(e) {
-    return this.startLogin(e, e.msg.replace(/^#?(dy|抖音)(扫码)?登录\s*/, "").trim())
+    return this.startLogin(e, e.msg.replace(/^#?(dy|抖音)(自动|扫码)?登录\s*/, "").trim(), true)
   }
 
   /**
-   * 自动登录 = 扫码登录 + 插件接管短信验证。
+   * `#抖音手动登录 [账号名]`：扫码，但抖音要验证时不代点按钮，一律给远程操作页面由人自己过。
    *
-   * 与 `#抖音登录` 只差一个 autoSms 标志，因此走同一个 startLogin，不另写一套流程。
-   * 传 true 表示显式打开，不读 security.autoSms。
-   * 它会真的向用户绑定的手机发一条短信（仅在抖音主动要求验证时才发）。
+   * 用在不想让插件往手机发短信、或自动点按钮总是失败的时候。
+   *
+   * 兼容老写法：这个名字原先是粘贴 Cookie 的指令（`#抖音手动登录 账号名 Cookie`）。账号名之后
+   * 还跟着一段像 Cookie 的内容（含 `=`，或是 JSON 数组）就转给粘贴登录；群里照旧撤回。
    *
    * @param {object} e 消息事件
-   * @returns {Promise<*>} startLogin 的结果
+   * @returns {Promise<*>}
    */
-  autoLogin(e) {
-    return this.startLogin(e, e.msg.replace(/^#?(dy|抖音)自动登录\s*/, "").trim(), true)
+  manualQrLogin(e) {
+    const rest = e.msg.replace(/^#?(dy|抖音)手动(扫码)?登录\s*/, "").trim()
+    const idx = rest.search(/\s/)
+    const tail = idx < 0 ? "" : rest.slice(idx + 1).trim()
+    if (looksLikeCookie(tail)) return this.pasteCookie(e, rest, "#抖音ck登录 账号名 Cookie")
+    // 账号名不能带空格（与其它指令一致），有第二段又不像 Cookie 就提示格式，而不是把整串当成账号名
+    if (tail)
+      return e.reply(
+        "格式：#抖音手动登录 [账号名]\n" +
+          "（扫码登录，验证由你在远程页面自己过；要粘贴 Cookie 请用「#抖音ck登录 账号名 Cookie」）"
+      )
+    return this.startLogin(e, rest, false)
   }
 
   /**
-   * 扫码登录的公共主体，两条扫码指令共用。
+   * 扫码登录的公共主体，自动 / 手动两条扫码指令共用。
    *
    * @param {object} e 消息事件
    * @param {string} name 账号名，留空则登录成功后读抖音昵称
@@ -164,13 +186,14 @@ export class DouyinLogin extends plugin {
     // 上下文超时比会话期限早 10 秒收尾：先由这里回一句「已超时」，避免用户刚看到
     // 「超时已取消」又收到会话那边的 expired 提示，像是出了两次错
     const wait = Math.max(60, Number(ttl || 600) - 10)
-    this.setContext("receiveSmsCode", false, wait, "等待验证码超时，本次自动登录已取消")
+    this.setContext("receiveSmsCode", false, wait, "等待验证码超时，本次登录已取消")
     this.e.dySessionId = sessionId
 
     const msg = [
       "📨 抖音要求短信验证，我已经替你点了「发送验证码」",
       `验证码已发到${phone ? ` ${phone}` : "你绑定的手机"}，请把收到的验证码发给我（直接发数字即可），我填进页面提交。`,
       `${Math.max(1, Math.round(wait / 60))} 分钟内有效，发送「取消」可中止。`,
+      "不想让我代发短信的话，下次用「#抖音手动登录」，验证会交给你在远程页面自己过。",
     ].join("\n")
 
     try {
@@ -208,20 +231,32 @@ export class DouyinLogin extends plugin {
   }
 
   /**
-   * 手动登录：`#抖音手动登录 账号名 Cookie`。
-   * 群内出现 Cookie 属于凭证泄露，直接拒收并提示撤回。
+   * 粘贴 Cookie 登录：`#抖音ck登录 账号名 Cookie`（也认 `#抖音cookie登录` / `#抖音粘贴登录`）。
    * @param {object} e 消息事件
    * @returns {Promise<*>} e.reply 的结果
    */
-  async manualLogin(e) {
-    const rest = e.msg.replace(/^#?(dy|抖音)手动登录\s*/, "").trim()
-    if (e.isGroup) return rejectInGroup(e, rest, "#抖音手动登录 账号名 Cookie")
+  cookieLogin(e) {
+    const rest = e.msg.replace(/^#?(dy|抖音)(ck|CK|cookie|Cookie|粘贴)登录\s*/, "").trim()
+    return this.pasteCookie(e, rest, "#抖音ck登录 账号名 Cookie")
+  }
+
+  /**
+   * 粘贴 Cookie 的公共主体，`#抖音ck登录` 与 `#抖音手动登录` 的老写法共用。
+   * 群内出现 Cookie 属于凭证泄露，直接拒收并提示撤回。
+   *
+   * @param {object} e 消息事件
+   * @param {string} rest 指令后面的「账号名 Cookie」
+   * @param {string} usage 正确用法，拼进提示里
+   * @returns {Promise<*>} e.reply 的结果
+   */
+  async pasteCookie(e, rest, usage) {
+    if (e.isGroup) return rejectInGroup(e, rest, usage)
 
     if (!rest)
       return e.reply(
         [
-          "手动登录格式：",
-          "#抖音手动登录 账号名 Cookie",
+          "粘贴 Cookie 登录格式：",
+          usage,
           "",
           "Cookie 获取：浏览器登录抖音 → F12 → Console → 输入 document.cookie → 复制结果",
           "⚠️ QQ 输入框会截断超长文本，Cookie 很长时请改用「#抖音文件登录 账号名」发 txt 文件。",
@@ -229,7 +264,7 @@ export class DouyinLogin extends plugin {
       )
 
     const idx = rest.search(/\s/)
-    if (idx < 0) return e.reply("缺少 Cookie 内容，格式：#抖音手动登录 账号名 Cookie")
+    if (idx < 0) return e.reply(`缺少 Cookie 内容，格式：${usage}`)
 
     return saveCookie(e, rest.slice(0, idx).trim(), rest.slice(idx + 1).trim(), "text")
   }
@@ -285,7 +320,7 @@ export class DouyinLogin extends plugin {
     const filePath = path.join(tmpDir, `${safeFileName(name || e.user_id)}-${Date.now()}.txt`)
     try {
       const url = await resolveFileUrl(e)
-      if (!url) return e.reply("文件链接获取失败，请改用「#抖音手动登录 账号名 Cookie」")
+      if (!url) return e.reply("文件链接获取失败，请改用「#抖音ck登录 账号名 Cookie」")
       if (!(await common.downFile(url, filePath))) return e.reply("文件下载失败，请重新发送")
 
       const text = fs.readFileSync(filePath, "utf8")
@@ -390,8 +425,14 @@ export class DouyinLogin extends plugin {
             ? "已停用"
             : "正常"
       lines.push("─────────")
-      lines.push(`${acc.name}｜${flag}${isRunning(e.self_id, acc.id) ? "｜运行中" : ""}`)
+      const who = acc.profile?.nickname && acc.profile.nickname !== acc.name ? `（抖音：${acc.profile.nickname}）` : ""
+      lines.push(`${acc.name}${who}｜${flag}${isRunning(e.self_id, acc.id) ? "｜运行中" : ""}`)
       lines.push(`好友：${acc.targets?.length ? acc.targets.map(targetLine).join("、") : "未配置"}`)
+      if (acc.cookieExpireAt) lines.push(`凭证最晚到：${formatTime(acc.cookieExpireAt)}${acc.syncedAt ? `，上次同步 ${formatTime(acc.syncedAt)}` : ""}`)
+      if (acc.mergeHint?.ids?.length) {
+        const names = acc.mergeHint.ids.map(id => accounts.find(a => a.id === id)?.name).filter(Boolean)
+        if (names.length) lines.push(`⚠️ 可能是「${names.join("」或「")}」重新登录：#抖音合并 ${names[0]} ${acc.name}`)
+      }
       if (acc.lastRun)
         lines.push(
           `上次：${acc.lastRun.ok ? "成功" : "失败"} 发 ${acc.lastRun.sent?.length || 0} 条` +
@@ -402,7 +443,8 @@ export class DouyinLogin extends plugin {
   }
 
   /**
-   * 按账号名删除账号及其 Cookie。store.remove 会连带清掉该账号的聊天记录。
+   * 按账号名删除账号及其 Cookie。store.remove 会连带清掉该账号的聊天记录，并把它的续火
+   * 好友留成一份「删除前备份」方案，删错了能在面板「好友方案」里套回去。
    * @param {object} e 消息事件
    * @returns {Promise<*>} e.reply 的结果
    */
@@ -411,9 +453,58 @@ export class DouyinLogin extends plugin {
     if (!name) return e.reply("格式：#抖音删除账号 账号名")
     const acc = store.findByName(e.self_id, name)
     if (!acc) return e.reply(`未找到账号「${name}」`)
+    if (isRunning(e.self_id, acc.id)) return e.reply(`账号「${name}」正在续火或聊天，等它结束再删`)
     store.remove(e.self_id, acc.id)
     audit.add("account.remove", { botId: e.self_id, userId: e.user_id, accountId: acc.id, account: acc.name })
-    return e.reply(`已删除账号「${name}」及其 Cookie`)
+    return e.reply(
+      `已删除账号「${name}」及其 Cookie` +
+        (acc.targets?.length ? `\n它的 ${acc.targets.length} 个续火好友已留成方案「${name}（删除前备份）」，可在面板里套用` : "")
+    )
+  }
+
+  /**
+   * 合并账号：`#抖音合并 旧账号名 新账号名`。
+   *
+   * 旧号 ck 过期后重新扫码，如果没认出来（升级前登录的老账号没记身份），列表里会多出一个
+   * 「抖音账号1234」。这条指令把新那条的登录凭证并进旧账号，旧账号的名字与续火好友保留，
+   * 新那条删掉。只给一个名字时，按登录成功时记下的合并提示自动找新那条。
+   *
+   * @param {object} e 消息事件
+   * @returns {Promise<*>} e.reply 的结果
+   */
+  async mergeAccount(e) {
+    const rest = e.msg.replace(/^#?(dy|抖音)合并(账号)?\s*/, "").trim()
+    const [intoName, fromName] = rest.split(/\s+/)
+    if (!intoName)
+      return e.reply(
+        "格式：#抖音合并 旧账号名 新账号名\n" +
+          "把新扫码登录的那个账号的凭证并进旧账号，旧账号的名字、续火好友、模板都保留，新那条会删掉。"
+      )
+    const into = store.findByName(e.self_id, intoName)
+    if (!into) return e.reply(`未找到账号「${intoName}」`)
+
+    let from = fromName ? store.findByName(e.self_id, fromName) : null
+    if (fromName && !from) return e.reply(`未找到账号「${fromName}」`)
+    if (!from) {
+      // 只给了旧账号名：找「登录时提示过可能是它」的那条新账号
+      const hinted = store.list(e.self_id).filter(a => a.mergeHint?.ids?.includes(into.id))
+      if (hinted.length !== 1)
+        return e.reply(
+          hinted.length
+            ? `有 ${hinted.length} 个新账号都可能是「${intoName}」：${hinted.map(a => a.name).join("、")}，请写明：#抖音合并 ${intoName} 新账号名`
+            : `没找到要并进「${intoName}」的新账号，请写明：#抖音合并 ${intoName} 新账号名`
+        )
+      from = hinted[0]
+    }
+    if (isRunning(e.self_id, into.id) || isRunning(e.self_id, from.id))
+      return e.reply("有账号正在续火或聊天，等它结束再合并")
+    try {
+      const account = store.mergeAccounts(e.self_id, into.id, from.id)
+      audit.add("account.merge", { botId: e.self_id, userId: e.user_id, accountId: account.id, account: account.name, from: from.name })
+      return e.reply(`✅ 已把「${from.name}」的登录凭证并进「${account.name}」，续火好友 ${account.targets?.length || 0} 个原样保留，「${from.name}」已删除`)
+    } catch (error) {
+      return e.reply(`合并失败：${toError(error).message}`)
+    }
   }
 }
 
@@ -476,6 +567,17 @@ async function sendVerifyLink(e, link) {
         "请先加机器人好友或允许临时会话，也可以改用「#抖音文件登录 账号名」导入 Cookie。"
     )
   }
+}
+
+/**
+ * 一段文本像不像 Cookie：`name=value` 形式，或 Cookie 导出插件的 JSON 数组 / 对象。
+ *
+ * 只给 `#抖音手动登录` 认老写法用：那条指令原先就是粘贴 Cookie，旧习惯发过来的内容必须
+ * 认出来（群里还要撤回），不能当成「账号名带空格」去启动一次扫码。
+ */
+function looksLikeCookie(text) {
+  const t = String(text || "").trim()
+  return /^[[{]/.test(t) || /[\w.-]+=[^\s;]/.test(t)
 }
 
 /**
